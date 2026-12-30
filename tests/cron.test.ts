@@ -147,6 +147,25 @@ describe("cadangan ke R2", () => {
     assert.equal(isi.filter((r) => r.table === "responses").length, 5205); // 5200 + 5 dari fixture
   });
 
+  test("tabel dengan composite PK tetap lengkap tanpa duplikat lintas halaman", async () => {
+    // 2600 responses x 2 instruments = 5200 baris response_scores (melintasi batas PAGE = 5000).
+    const respValues = Array.from({ length: 2600 }, (_, i) => `(${i + 100}, 1, 1, 1, 'app')`).join(",");
+    await db.exec(`INSERT INTO responses (id, period_id, awardee_id, measurement_id, source) VALUES ${respValues}`);
+    const scoreValues = Array.from(
+      { length: 2600 },
+      (_, i) => `(${i + 100}, 1, 3), (${i + 100}, 2, 4)`,
+    ).join(",");
+    await db.exec(`INSERT INTO response_scores (response_id, instrument_id, score) VALUES ${scoreValues}`);
+
+    const bucket = fakeBucket();
+    const hasil = await backupToR2(db, bucket, "2026-10-01T00:00:00.000Z");
+    const isi = bucket.objects.get(hasil.key)!.trim().split("\n").map((l) => JSON.parse(l));
+    const scores = isi.filter((r) => r.table === "response_scores");
+    assert.equal(scores.length, 5200);
+    const uniqueKeys = new Set(scores.map((r) => `${r.row.response_id}:${r.row.instrument_id}`));
+    assert.equal(uniqueKeys.size, 5200);
+  });
+
   test("cadangan lebih tua dari 30 hari dibuang", async () => {
     const bucket = fakeBucket();
     await bucket.put("backup/2026-08-01.ndjson", "lama");

@@ -131,38 +131,58 @@ export async function shortfalls(db: D1Database, periodId: number): Promise<Awar
 
 // ---------- cadangan harian ----------
 
-// Tabel yang dicadangkan. `sessions` dan `login_tokens` sengaja tidak ikut: isinya kredensial berumur
-// pendek, dan memulihkannya justru berbahaya.
-const BACKUP_TABLES = [
-  "regions",
-  "awardees",
-  "periods",
-  "instruments",
-  "period_measurements",
-  "responses",
-  "response_scores",
-  "response_feedback",
-  "users",
-  "audit_log",
-] as const;
+// Tabel yang dicadangkan beserta primary key untuk paginasi berbasis cursor/keyset.
+// `sessions` dan `login_tokens` sengaja tidak ikut: isinya kredensial berumur pendek,
+// dan memulihkannya justru berbahaya.
+const BACKUP_TABLES: ReadonlyArray<{ name: string; pk: readonly string[] }> = [
+  { name: "regions", pk: ["id"] },
+  { name: "awardees", pk: ["id"] },
+  { name: "periods", pk: ["id"] },
+  { name: "instruments", pk: ["id"] },
+  { name: "period_measurements", pk: ["period_id", "measurement_id"] },
+  { name: "responses", pk: ["id"] },
+  { name: "response_scores", pk: ["response_id", "instrument_id"] },
+  { name: "response_feedback", pk: ["response_id", "field"] },
+  { name: "users", pk: ["id"] },
+  { name: "audit_log", pk: ["id"] },
+];
 
 export type BackupResult = { key: string; rows: number; bytes: number };
 
-// Dibaca bertahap: satu SELECT * atas puluhan ribu baris skor bisa melewati batas ukuran balasan D1.
+// Dibaca bertahap dengan keyset/cursor pagination: menghindari O(N²) full scan dari OFFSET
+// sekaligus menjaga setiap balasan D1 di bawah batas ukuran.
 const PAGE = 5000;
 
 export async function backupToR2(db: D1Database, bucket: R2Bucket, now: string): Promise<BackupResult> {
   const lines: string[] = [];
   let rows = 0;
 
-  for (const table of BACKUP_TABLES) {
-    for (let offset = 0; ; offset += PAGE) {
-      const { results } = await db.prepare(`SELECT * FROM ${table} LIMIT ? OFFSET ?`).bind(PAGE, offset).all<Record<string, unknown>>();
+  for (const { name, pk } of BACKUP_TABLES) {
+    const orderCols = pk.join(", ");
+    let lastRow: Record<string, unknown> | null = null;
+
+    for (;;) {
+      let stmt: D1PreparedStatement;
+      if (!lastRow) {
+        stmt = db.prepare(`SELECT * FROM ${name} ORDER BY ${orderCols} LIMIT ?`).bind(PAGE);
+      } else if (pk.length === 1) {
+        stmt = db.prepare(`SELECT * FROM ${name} WHERE ${pk[0]} > ? ORDER BY ${orderCols} LIMIT ?`).bind(lastRow[pk[0]], PAGE);
+      } else {
+        const tupleCols = `(${pk.join(", ")})`;
+        const placeholders = `(${pk.map(() => "?").join(", ")})`;
+        const cursorVals = pk.map((col) => lastRow![col]);
+        stmt = db
+          .prepare(`SELECT * FROM ${name} WHERE ${tupleCols} > ${placeholders} ORDER BY ${orderCols} LIMIT ?`)
+          .bind(...cursorVals, PAGE);
+      }
+
+      const { results } = await stmt.all<Record<string, unknown>>();
       for (const row of results) {
-        lines.push(JSON.stringify({ table, row }));
+        lines.push(JSON.stringify({ table: name, row }));
         rows += 1;
       }
       if (results.length < PAGE) break;
+      lastRow = results[results.length - 1]!;
     }
   }
 
